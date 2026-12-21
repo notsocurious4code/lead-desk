@@ -38,3 +38,30 @@ test('admin can list leads', async () => {
   assert.equal(res.body.length, 1);
   await t.close();
 });
+
+test('leads today survives a new server instance on the same database', async () => {
+  const now = new Date('2026-12-22T03:30:00.000Z');
+  const clock = () => new Date(now.getTime());
+  const first = await startTestServer({ clock });
+  let second;
+  try {
+    second = await startTestServer({ clock, db: first.db });
+    const created = await first.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Test Person', email: 'test@mail.example', message: 'Hello' },
+    });
+    assert.equal(created.status, 201);
+    first.db.prepare('UPDATE leads SET created_at = ? WHERE id = ?').run(now.toISOString(), created.body.id);
+
+    const onFirst = await first.request('/api/stats');
+    assert.equal(onFirst.status, 200);
+    assert.equal(onFirst.body.leadsToday, 1);
+
+    const onSecond = await second.request('/api/stats');
+    assert.equal(onSecond.status, 200);
+    assert.equal(onSecond.body.leadsToday, 1);
+  } finally {
+    await second?.close();
+    await first.close();
+  }
+});

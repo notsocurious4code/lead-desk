@@ -4,14 +4,20 @@ import { leadScope } from './lib/access.js';
 import { runDigest } from './lib/digest.js';
 
 const TEAMS = ['sales', 'accounts'];
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+// Current calendar day in IST, as a half-open UTC interval. The offset is written
+// on the timestamp so the bounds do not follow the process timezone.
+function currentIstDay(now) {
+  const ymd = new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+  const start = new Date(`${ymd}T00:00:00+05:30`);
+  const nextDayStart = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { start: start.toISOString(), nextDayStart: nextDayStart.toISOString() };
+}
 
 export function createApp({ db, mailer = createMailer(db), clock = () => new Date() } = {}) {
   const app = express();
   app.use(express.json());
-
-  // Counter for the dashboard. Reset when the day changes.
-  let leadsToday = 0;
-  let counterDay = clock().toDateString();
 
   function currentUser(req) {
     const id = Number(req.get('x-user-id'));
@@ -50,16 +56,14 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
       .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
 
-    if (clock().toDateString() !== counterDay) {
-      counterDay = clock().toDateString();
-      leadsToday = 0;
-    }
-    leadsToday += 1;
-
     res.status(201).json({ id: Number(result.lastInsertRowid) });
   });
 
   app.get('/api/stats', (req, res) => {
+    const { start, nextDayStart } = currentIstDay(clock());
+    const { leadsToday } = db
+      .prepare('SELECT COUNT(*) AS leadsToday FROM leads WHERE created_at >= ? AND created_at < ?')
+      .get(start, nextDayStart);
     res.json({ leadsToday });
   });
 

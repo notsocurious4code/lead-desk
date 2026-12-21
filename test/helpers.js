@@ -2,9 +2,8 @@ import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
 
-// Starts the API on a random port with a fresh in-memory database.
-export async function startTestServer({ clock } = {}) {
-  const db = openDb(':memory:');
+// Starts the API on a random port. Pass db to reuse an existing database.
+export async function startTestServer({ clock, db = openDb(':memory:') } = {}) {
   migrate(db);
   const app = createApp({ db, mailer: createMailer(db, { delayMs: 5 }), clock });
   const server = await new Promise((resolve) => {
