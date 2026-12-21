@@ -257,3 +257,168 @@ test('listing leads prepares a constant number of queries', async () => {
     await t.close();
   }
 });
+
+function seedAccess(db) {
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(db, { id: 3, role: 'manager', team: 'accounts' });
+  addUser(db, { id: 4, role: 'member', team: 'sales' });
+  addUser(db, { id: 5, role: 'member', team: 'sales' });
+  return {
+    mine: insertLead(db, { name: 'Mine', team: 'sales', ownerId: 4 }),
+    open: insertLead(db, { name: 'Open sales', team: 'sales' }),
+    theirs: insertLead(db, { name: 'Theirs', team: 'sales', ownerId: 5 }),
+    accounts: insertLead(db, { name: 'Accounts', team: 'accounts' }),
+  };
+}
+
+function noteCount(db, leadId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM notes WHERE lead_id = ?').get(leadId).n;
+}
+
+function leadNames(body) {
+  return body.map((lead) => lead.name).sort();
+}
+
+test('sales manager sees only sales leads', async () => {
+  const t = await startTestServer();
+  try {
+    const leads = seedAccess(t.db);
+    const list = await t.request('/api/leads', { userId: 2 });
+    assert.equal(list.status, 200);
+    assert.deepEqual(leadNames(list.body), ['Mine', 'Open sales', 'Theirs']);
+
+    const own = await t.request(`/api/leads/${leads.mine}`, { userId: 2 });
+    assert.equal(own.status, 200);
+    assert.equal(own.body.name, 'Mine');
+
+    const other = await t.request(`/api/leads/${leads.accounts}`, { userId: 2 });
+    assert.equal(other.status, 404);
+    assert.deepEqual(other.body, { error: 'Lead not found' });
+
+    const before = noteCount(t.db, leads.accounts);
+    const note = await t.request(`/api/leads/${leads.accounts}/notes`, {
+      method: 'POST',
+      userId: 2,
+      body: { text: 'Should not be saved' },
+    });
+    assert.equal(note.status, 404);
+    assert.equal(noteCount(t.db, leads.accounts), before);
+  } finally {
+    await t.close();
+  }
+});
+
+test('accounts manager sees only accounts leads', async () => {
+  const t = await startTestServer();
+  try {
+    const leads = seedAccess(t.db);
+    const list = await t.request('/api/leads', { userId: 3 });
+    assert.equal(list.status, 200);
+    assert.deepEqual(leadNames(list.body), ['Accounts']);
+
+    const own = await t.request(`/api/leads/${leads.accounts}`, { userId: 3 });
+    assert.equal(own.status, 200);
+    assert.equal(own.body.name, 'Accounts');
+
+    const other = await t.request(`/api/leads/${leads.open}`, { userId: 3 });
+    assert.equal(other.status, 404);
+
+    const before = noteCount(t.db, leads.mine);
+    const note = await t.request(`/api/leads/${leads.mine}/notes`, {
+      method: 'POST',
+      userId: 3,
+      body: { text: 'Should not be saved' },
+    });
+    assert.equal(note.status, 404);
+    assert.equal(noteCount(t.db, leads.mine), before);
+  } finally {
+    await t.close();
+  }
+});
+
+test('sales member sees own and unassigned sales leads', async () => {
+  const t = await startTestServer();
+  try {
+    const leads = seedAccess(t.db);
+    const list = await t.request('/api/leads', { userId: 4 });
+    assert.equal(list.status, 200);
+    assert.deepEqual(leadNames(list.body), ['Mine', 'Open sales']);
+
+    const own = await t.request(`/api/leads/${leads.mine}`, { userId: 4 });
+    assert.equal(own.status, 200);
+    const open = await t.request(`/api/leads/${leads.open}`, { userId: 4 });
+    assert.equal(open.status, 200);
+
+    const teammate = await t.request(`/api/leads/${leads.theirs}`, { userId: 4 });
+    assert.equal(teammate.status, 404);
+    const accounts = await t.request(`/api/leads/${leads.accounts}`, { userId: 4 });
+    assert.equal(accounts.status, 404);
+
+    const beforeTheirs = noteCount(t.db, leads.theirs);
+    const beforeAccounts = noteCount(t.db, leads.accounts);
+    const deniedTeam = await t.request(`/api/leads/${leads.theirs}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'Should not be saved' },
+    });
+    const deniedOther = await t.request(`/api/leads/${leads.accounts}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'Should not be saved' },
+    });
+    assert.equal(deniedTeam.status, 404);
+    assert.equal(deniedOther.status, 404);
+    assert.equal(noteCount(t.db, leads.theirs), beforeTheirs);
+    assert.equal(noteCount(t.db, leads.accounts), beforeAccounts);
+
+    const saved = await t.request(`/api/leads/${leads.mine}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'My follow-up' },
+    });
+    const savedOpen = await t.request(`/api/leads/${leads.open}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'Unassigned follow-up' },
+    });
+    assert.equal(saved.status, 201);
+    assert.equal(savedOpen.status, 201);
+    assert.equal(noteCount(t.db, leads.mine), 1);
+    assert.equal(noteCount(t.db, leads.open), 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('admin can read and annotate leads on both teams', async () => {
+  const t = await startTestServer();
+  try {
+    const leads = seedAccess(t.db);
+    const list = await t.request('/api/leads', { userId: 1 });
+    assert.equal(list.status, 200);
+    assert.deepEqual(leadNames(list.body), ['Accounts', 'Mine', 'Open sales', 'Theirs']);
+
+    const sales = await t.request(`/api/leads/${leads.mine}`, { userId: 1 });
+    const accounts = await t.request(`/api/leads/${leads.accounts}`, { userId: 1 });
+    assert.equal(sales.status, 200);
+    assert.equal(accounts.status, 200);
+
+    const salesNote = await t.request(`/api/leads/${leads.mine}/notes`, {
+      method: 'POST',
+      userId: 1,
+      body: { text: 'Admin sales note' },
+    });
+    const accountsNote = await t.request(`/api/leads/${leads.accounts}/notes`, {
+      method: 'POST',
+      userId: 1,
+      body: { text: 'Admin accounts note' },
+    });
+    assert.equal(salesNote.status, 201);
+    assert.equal(accountsNote.status, 201);
+    assert.equal(noteCount(t.db, leads.mine), 1);
+    assert.equal(noteCount(t.db, leads.accounts), 1);
+  } finally {
+    await t.close();
+  }
+});
