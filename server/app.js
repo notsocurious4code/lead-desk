@@ -45,18 +45,31 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
-
-    await mailer.send({
-      to: email,
+    const submissionId = submission_id ?? null;
+    const thankYou = {
+      to: email.trim(),
       subject: 'Thanks for your enquiry',
       body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    };
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    if (mailer.pause) await mailer.pause();
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+    db.exec('BEGIN');
+    try {
+      const result = db
+        .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submissionId);
+      mailer.record(thankYou);
+      db.exec('COMMIT');
+      res.status(201).json({ id: Number(result.lastInsertRowid) });
+    } catch (err) {
+      db.exec('ROLLBACK');
+      if (submissionId && String(err?.message ?? '').includes('UNIQUE constraint failed')) {
+        const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId);
+        if (existing) return res.status(201).json({ id: Number(existing.id) });
+      }
+      throw err;
+    }
   });
 
   app.get('/api/stats', (req, res) => {
