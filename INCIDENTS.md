@@ -175,3 +175,92 @@ The tests also verify that denied note requests do not create database records.
 All four role-based regression tests passed.
 
 The complete `npm test` suite passed with 13 tests and 0 failures after the fix.
+
+## Bug 5: Lead notes appear empty after the database migration
+
+### Symptom
+
+Lead notes appeared empty after the database migration. The note rows were still listed, but their text was blank.
+
+### Investigation
+
+Before migration `003`, existing notes stored their text in the `body` column. Migration `003_notes_content.sql` added the `content` column and was intended to copy each existing `body` into `content`.
+
+The backfill statement used `WHERE content IS NOT NULL`. Adding `content` left that column `NULL` on every existing row, so the `UPDATE` matched no rows. The original `body` values remained in place, and each note stayed linked to its lead through `lead_id`.
+
+`GET /api/leads/:id` in `server/app.js` read `notes.content AS text`. `web/src/LeadDetail.jsx` displays that `text` value, so existing notes rendered with empty text. Notes created later through `POST /api/leads/:id/notes` wrote both `body` and `content`, so newly created notes were not affected. `server/seed.js` inserted only `body`, so seeded notes also had a null `content`.
+
+### Root cause
+
+Migration `003_notes_content.sql` added `content` but did not backfill it, because the copy ran only `WHERE content IS NOT NULL`. The detail API read `notes.content AS text`, so existing note text appeared empty even though the note records were still present and linked to their leads.
+
+### Fix
+
+Added migration `004_backfill_note_content.sql` to copy `body` into `content` where `content` is `NULL` and `body` is not `NULL`. Migrations `001`, `002`, and `003` were left unchanged. The existing migration runner discovers `.sql` files in name order and applies `004` automatically.
+
+Updated `server/seed.js` so newly seeded notes populate both `body` and `content`.
+
+Updated the detail API to use `COALESCE(notes.content, notes.body) AS text` as a fallback when `content` is still null.
+
+### Regression test
+
+Added tests in `test/notes.test.js`:
+
+- `migration 004 copies body into empty content and keeps the note identity` verifies that a legacy note keeps its id and `lead_id`, and that `content` equals the original `body`.
+- `migration 004 leaves an already populated content value unchanged` verifies that migration 004 does not overwrite existing content.
+- `lead detail returns the text of a note whose content is still null` verifies that the detail API returns the original text when `content` is `NULL`.
+- `a newly posted note is returned on the lead detail` verifies that a newly created note can be retrieved correctly.
+
+### Verification
+
+The test suite passed with 17 tests and 0 failures at the time Bug 5 was implemented.
+
+The local database was checked after the migration: 399 total notes, 399 populated, and 0 with `NULL` content. Production data was not verified, and this report does not claim that production notes have already been migrated.
+
+The code was committed and pushed in commit `98dbfb5` (`Fix legacy lead note content migration`).
+
+## Bug 6: Duplicate thank-you messages and duplicate lead records
+
+### Symptom
+
+Submitting an enquiry more than once could create duplicate lead records and duplicate thank-you messages.
+
+### Investigation
+
+`web/src/EnquiryForm.jsx` creates a submission ID for the current form submission and sends it as `submission_id`. The Send button stays available while the request is in flight, so a repeated tap can post the same submission again. The same submission ID is reused until that request succeeds.
+
+`POST /api/leads` in `server/app.js` stored `submission_id` but did not look it up or reject a repeat. The `submission_id` column in `server/migrations/001_init.sql` had no unique constraint. Each request recorded a thank-you message in `outbox` and inserted a new lead.
+
+Concurrent requests could both insert leads and record thank-you messages. Multiple application instances share the database, and repeated mobile taps can send the same submission more than once, so the same enquiry could be processed more than once.
+
+### Root cause
+
+The API did not enforce idempotency for repeated submission IDs, and `leads.submission_id` did not have a unique constraint. Concurrent requests, repeated taps, and separate application instances could each insert a lead and record a thank-you message for the same submission.
+
+### Fix
+
+Added migration `005_unique_submission_id.sql` to create a unique index on `leads.submission_id`. Multiple `NULL` submission IDs remain allowed. The migration refuses to proceed if existing non-null duplicate submission IDs are found, and it does not delete or modify those rows.
+
+Updated `POST /api/leads` to return the existing lead ID when a submission ID has already been processed. Lead insertion and outbox recording now happen within one database transaction. If outbox recording fails, the lead insert is rolled back. The mailer pause used by the concurrency test happens before the transaction.
+
+Only the request that successfully creates the lead records the thank-you message. A repeated submission ID returns the existing lead ID and does not record another thank-you message. Requests without a submission ID, and requests with different submission IDs, still create separate leads.
+
+### Regression test
+
+Added tests in `test/leads.test.js`:
+
+- `repeating a submission id returns the same lead and one thank-you` covers sequential duplicate submissions.
+- `concurrent requests with the same submission id create one lead and one email` covers concurrent duplicate submissions.
+- `two database connections still create one lead for one submission id` covers two application instances using separate SQLite connections to the same temporary database file.
+- `retrying a completed submission does not add another lead or email` covers a retry after a completed submission.
+- `different submission ids create separate leads and thank-you emails` verifies that different submission IDs create separate leads.
+- `enquiries without a submission id still create a lead and a thank-you` verifies that requests without submission IDs still work.
+- `a failed thank-you record rolls back the lead insert` verifies rollback when `mailer.record()` fails.
+
+### Verification
+
+The complete test suite passed with 24 tests and 0 failures. `git diff --check` passed.
+
+The separate-connection concurrency test passed. The rollback test confirmed that a failed outbox write leaves no lead or outbox record.
+
+Production migration and deployment were not verified.
